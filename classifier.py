@@ -31,9 +31,9 @@ def metrics(x, y, p):
     return float(loss), float(np.mean(probs.argmax(axis=1) == y))
 
 
-def train():
+def train(dataset=DATA / "digits.npz", results=RESULTS):
     rng = np.random.default_rng(37)
-    with np.load(DATA / "digits.npz") as data:
+    with np.load(dataset) as data:
         x, y = patches(data["train_x"]), data["train_y"]
         vx, vy = patches(data["val_x"]), data["val_y"]
     p = {"filters": rng.normal(0, (2/25)**0.5, (25, 16)).astype("f"),
@@ -43,8 +43,8 @@ def train():
     first = {k: np.zeros_like(v) for k, v in p.items()}
     second = {k: np.zeros_like(v) for k, v in p.items()}
     step, best = 0, float("inf")
-    RESULTS.mkdir(exist_ok=True)
-    with (RESULTS / "history.csv").open("w") as f:
+    results.mkdir(parents=True, exist_ok=True)
+    with (results / "history.csv").open("w") as f:
         writer = csv.writer(f)
         writer.writerow(["epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy"])
         for epoch in range(1, 31):
@@ -69,7 +69,7 @@ def train():
             writer.writerow([epoch, *tm, *vm])
             if vm[0] < best:
                 best = vm[0]
-                np.savez(MODEL, **p)
+                np.savez(results / "model.npz", **p)
 
 
 def evaluate():
