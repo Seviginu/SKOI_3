@@ -1,4 +1,3 @@
-"""Train and assess the same CNN on the OpenCV handwritten digits sheet."""
 import argparse
 import csv
 from pathlib import Path

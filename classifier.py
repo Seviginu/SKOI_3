@@ -1,4 +1,3 @@
-"""Digit CNN and training loop. Run from the repository root."""
 import argparse
 import csv
 from pathlib import Path
@@ -34,7 +33,6 @@ def load_model(folder):
     if checkpoint.exists():
         model.load_state_dict(torch.load(checkpoint, weights_only=True))
     else:
-        # Original NPZ stores convolution and dense inputs in channels-last order.
         with np.load(folder / "model.npz") as p:
             model.load_state_dict({
                 "0.weight": torch.from_numpy(p["filters"].T.reshape(16, 1, 5, 5)),

@@ -1,4 +1,3 @@
-"""Build the training archive and optionally collect labelled PDF glyphs."""
 import argparse
 import csv
 from pathlib import Path
