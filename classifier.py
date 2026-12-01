@@ -1,75 +1,93 @@
-"""Digit CNN implemented with NumPy. Run from the repository root."""
+"""Digit CNN and training loop. Run from the repository root."""
 import argparse
 import csv
 from pathlib import Path
 
 import numpy as np
+import torch
 from PIL import Image
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
 
 from prepare import DATA, normalize
 
 RESULTS = Path("results")
-MODEL = RESULTS / "model.npz"
 
 
-def patches(images):
-    windows = np.lib.stride_tricks.sliding_window_view(images, (5, 5), axis=(1, 2))
-    return np.ascontiguousarray(windows.reshape(-1, 16, 16, 25), dtype=np.float32) / 255
+def network():
+    return nn.Sequential(
+        nn.Conv2d(1, 16, kernel_size=5),
+        nn.ReLU(),
+        nn.AvgPool2d(4),
+        nn.Flatten(),
+        nn.Linear(256, 10),
+    )
 
 
-def forward(x, p):
-    features = np.maximum(x @ p["filters"] + p["bias"], 0)
-    pooled = features.reshape(-1, 4, 4, 4, 4, 16).mean(axis=(2, 4)).reshape(-1, 256)
-    logits = pooled @ p["weights"] + p["offset"]
-    exp = np.exp(logits - logits.max(axis=1, keepdims=True))
-    return exp / exp.sum(axis=1, keepdims=True), features, pooled
+def inputs(images):
+    return torch.from_numpy(np.stack(images)).unsqueeze(1).float() / 255
 
 
-def metrics(x, y, p):
-    probs = np.concatenate([forward(x[i:i+64], p)[0] for i in range(0, len(y), 64)])
-    loss = -np.log(np.maximum(probs[np.arange(len(y)), y], 1e-30)).mean()
-    return float(loss), float(np.mean(probs.argmax(axis=1) == y))
+def load_model(folder):
+    model = network()
+    checkpoint = folder / "model.pt"
+    if checkpoint.exists():
+        model.load_state_dict(torch.load(checkpoint, weights_only=True))
+    else:
+        # Original NPZ stores convolution and dense inputs in channels-last order.
+        with np.load(folder / "model.npz") as p:
+            model.load_state_dict({
+                "0.weight": torch.from_numpy(p["filters"].T.reshape(16, 1, 5, 5)),
+                "0.bias": torch.from_numpy(p["bias"]),
+                "4.weight": torch.from_numpy(p["weights"].T.reshape(10, 4, 4, 16)
+                                             .transpose(0, 3, 1, 2).reshape(10, 256)),
+                "4.bias": torch.from_numpy(p["offset"]),
+            })
+    return model.eval()
+
+
+@torch.no_grad()
+def predict_batch(images, model):
+    return model(inputs(images)).argmax(dim=1).numpy()
+
+
+@torch.no_grad()
+def metrics(model, x, y, criterion):
+    logits = model(x)
+    return criterion(logits, y).item(), (logits.argmax(dim=1) == y).float().mean().item()
 
 
 def train(dataset=DATA / "digits.npz", results=RESULTS):
-    rng = np.random.default_rng(37)
+    torch.manual_seed(37)
+    model = network()
+    for layer in (model[0], model[4]):
+        nn.init.kaiming_normal_(layer.weight)
+        nn.init.zeros_(layer.bias)
     with np.load(dataset) as data:
-        x, y = patches(data["train_x"]), data["train_y"]
-        vx, vy = patches(data["val_x"]), data["val_y"]
-    p = {"filters": rng.normal(0, (2/25)**0.5, (25, 16)).astype("f"),
-         "bias": np.zeros(16, "f"),
-         "weights": rng.normal(0, (2/256)**0.5, (256, 10)).astype("f"),
-         "offset": np.zeros(10, "f")}
-    first = {k: np.zeros_like(v) for k, v in p.items()}
-    second = {k: np.zeros_like(v) for k, v in p.items()}
-    step, best = 0, float("inf")
+        x, y = inputs(data["train_x"]), torch.from_numpy(data["train_y"]).long()
+        vx, vy = inputs(data["val_x"]), torch.from_numpy(data["val_y"]).long()
+    batches = DataLoader(TensorDataset(x, y), batch_size=64, shuffle=True)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.003)
+    criterion = nn.CrossEntropyLoss()
     results.mkdir(parents=True, exist_ok=True)
+    best = float("inf")
     with (results / "history.csv").open("w") as f:
         writer = csv.writer(f)
         writer.writerow(["epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy"])
         for epoch in range(1, 31):
-            order = rng.permutation(len(y))
-            for start in range(0, len(y), 64):
-                idx = order[start:start+64]
-                batch = x[idx]
-                delta, features, pooled = forward(batch, p)
-                delta[np.arange(len(idx)), y[idx]] -= 1
-                delta /= len(idx)
-                dp = (delta @ p["weights"].T).reshape(-1, 4, 4, 16)
-                df = dp.repeat(4, axis=1).repeat(4, axis=2) * (features > 0) / 16
-                grad = {"weights": pooled.T @ delta, "offset": delta.sum(axis=0),
-                        "filters": batch.reshape(-1, 25).T @ df.reshape(-1, 16),
-                        "bias": df.sum(axis=(0, 1, 2))}
-                step += 1
-                for k, g in grad.items():
-                    first[k] = .9 * first[k] + .1 * g
-                    second[k] = .999 * second[k] + .001 * g**2
-                    p[k] -= .003 * (first[k] / (1-.9**step)) / (np.sqrt(second[k] / (1-.999**step)) + 1e-8)
-            tm, vm = metrics(x, y, p), metrics(vx, vy, p)
-            writer.writerow([epoch, *tm, *vm])
-            if vm[0] < best:
-                best = vm[0]
-                np.savez(results / "model.npz", **p)
+            model.train()
+            for images, labels in batches:
+                optimizer.zero_grad()
+                loss = criterion(model(images), labels)
+                loss.backward()
+                optimizer.step()
+            model.eval()
+            train_metrics = metrics(model, x, y, criterion)
+            val_loss, val_accuracy = metrics(model, vx, vy, criterion)
+            writer.writerow([epoch, *train_metrics, val_loss, val_accuracy])
+            if val_loss < best:
+                best = val_loss
+                torch.save(model.state_dict(), results / "model.pt")
 
 
 def evaluate():
@@ -77,8 +95,7 @@ def evaluate():
         rows = list(csv.DictReader(f))
     images = [normalize(Image.open(DATA / "test" / row["file"])) for row in rows]
     y = np.array([int(row["label"]) for row in rows])
-    with np.load(MODEL) as p:
-        predictions = forward(patches(np.stack(images)), p)[0].argmax(axis=1)
+    predictions = predict_batch(images, load_model(RESULTS))
     with (RESULTS / "predictions.csv").open("w") as f:
         writer = csv.writer(f)
         writer.writerow(["file", "label", "prediction"])
@@ -98,5 +115,5 @@ if __name__ == "__main__":
     else:
         if args.image is None:
             parser.error("predict requires an image")
-        with np.load(MODEL) as params, Image.open(args.image) as image:
-            print(forward(patches(normalize(image)[None]), params)[0].argmax())
+        with Image.open(args.image) as image:
+            print(predict_batch([normalize(image)], load_model(RESULTS))[0])

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-from classifier import DATA, RESULTS, forward, normalize, patches, train
+from classifier import DATA, RESULTS, load_model, normalize, predict_batch, train
 
 FOLDER = DATA / "handwritten"
 OUTPUT = RESULTS / "handwritten"
@@ -47,15 +47,10 @@ def prepare():
     np.savez_compressed(ARCHIVE, **archive)
 
 
-def predict_batch(images, params):
-    return np.concatenate([forward(patches(images[i:i+64]), params)[0].argmax(axis=1)
-                           for i in range(0, len(images), 64)])
-
-
 def test():
-    with np.load(ARCHIVE) as data, np.load(OUTPUT / "model.npz") as params:
+    with np.load(ARCHIVE) as data:
         ids, images, labels = (data["test_"+key] for key in ("ids", "x", "y"))
-        predictions = predict_batch(images, params)
+        predictions = predict_batch(images, load_model(OUTPUT))
         known = np.isin(ids, data["comparison_ids"])
     with (OUTPUT / "predictions.csv").open("w") as f:
         writer = csv.writer(f)
@@ -80,5 +75,5 @@ if __name__ == "__main__":
     else:
         if args.image is None:
             parser.error("predict requires an image")
-        with Image.open(args.image) as image, np.load(OUTPUT / "model.npz") as params:
-            print(predict_batch(normalize(image)[None], params)[0])
+        with Image.open(args.image) as image:
+            print(predict_batch([normalize(image)], load_model(OUTPUT))[0])
